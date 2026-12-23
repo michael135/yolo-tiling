@@ -407,7 +407,8 @@ class TileConfig:
                  margins: Union[float, Tuple[float, float, float, float]] = 0.0,
                  include_negative_samples: bool = True,
                  copy_source_data: bool = False,
-                 compression: int = 90):
+                 compression: int = 90,
+                 remove_cut_objects: bool = False):
         """
         Args:
             slice_wh: Size of each slice (width, height)
@@ -423,7 +424,10 @@ class TileConfig:
             include_negative_samples: Include tiles without annotations
             copy_source_data: Copy original source images to target directory
             compression: Compression percentage for different output formats (0-100)
+            remove_cut_objects: Instance segmentation only. Drop the label of any object that a tile
+                cuts, and paint its visible part black on the tile image
         """
+        self.remove_cut_objects = remove_cut_objects
         self.slice_wh = slice_wh if isinstance(slice_wh, tuple) else (slice_wh, slice_wh)
         self.overlap_wh = overlap_wh
         self.annotation_type = annotation_type
@@ -1005,6 +1009,40 @@ class YoloTiler:
             df = pd.DataFrame(labels, columns=['class', 'x1', 'y1', 'w', 'h'])
             df.to_csv(path, sep=' ', index=False, header=False, float_format='%.6f')
 
+    def _blackout_cut_objects(self, 
+                              tile_data: np.ndarray, 
+                              cut_parts: List, 
+                              kept_parts: List, 
+                              origin: Tuple[int, int]) -> None:
+        """
+        Paint cut objects black in place, leaving pixels that belong to whole objects.
+
+        Args:
+            tile_data: Tile image as (bands, height, width)
+            cut_parts: Visible geometry of objects cut by the tile, in image coordinates
+            kept_parts: Geometry of objects fully inside the tile, in image coordinates
+            origin: Top-left corner of the tile in image coordinates
+        """
+        mask = np.zeros(tile_data.shape[1:], dtype=np.uint8)
+
+        def fill(geom, value):
+            if isinstance(geom, Polygon):
+                if geom.is_empty:
+                    return
+                rings = [geom.exterior, *geom.interiors]
+                points = [np.round(np.array(ring.coords) - origin).astype(np.int32) for ring in rings]
+                cv2.fillPoly(mask, points, value)
+            else:
+                for part in getattr(geom, 'geoms', []):
+                    fill(part, value)
+
+        for geom in cut_parts:
+            fill(geom, 1)
+        for geom in kept_parts:
+            fill(geom, 0)
+
+        tile_data[:, mask == 1] = 0
+
     def tile_image(self, 
                    image_path: Path, 
                    label_path: Union[Path, str],  # Path to labels.txt, or class name
@@ -1130,7 +1168,9 @@ class YoloTiler:
                                         try:
                                             clipped_polygon = polygon.intersection(effective_area)
                                             if not clipped_polygon.is_empty:
-                                                boxes.append((class_id, clipped_polygon))
+                                                # Keep the full shape so cuts by margins are detected too
+                                                boxes.append((class_id, polygon if self.config.remove_cut_objects
+                                                              else clipped_polygon))
                                                 
                                         except (shapely.errors.GEOSException, ValueError) as e:
                                             print(f"Warning: Failed to process polygon in {image_path.name}: {e}")
@@ -1196,6 +1236,7 @@ class YoloTiler:
                         if self.annotation_type != "semantic_segmentation":
                             # Process OD/IS annotations for this tile
                             tile_labels_list = []  # Use a temp list
+                            cut_parts, kept_parts = [], []  # Used with remove_cut_objects
                             for box_class, box_polygon in boxes:
                                 if tile_polygon.intersects(box_polygon):
                                     intersection = tile_polygon.intersection(box_polygon)
@@ -1218,11 +1259,23 @@ class YoloTiler:
                                         tile_labels_list.append([box_class, new_x, new_y, new_width, new_height])
                                     else:
                                         # Handle instance segmentation
+                                        if self.config.remove_cut_objects:
+                                            if intersection.area == 0:
+                                                continue  # Only touches the tile edge
+                                            # More than 1 px^2 outside the tile means the object is cut
+                                            if box_polygon.difference(tile_polygon).area > 1.0:
+                                                cut_parts.append(intersection)
+                                                continue
+                                            kept_parts.append(intersection)
+
                                         coord_lists = self._process_intersection(intersection)
                                         normalized = self._normalize_coordinates(coord_lists, 
                                                                                  (abs_x1, abs_y1, abs_x2, abs_y2))
                                         tile_labels_list.append([box_class, normalized])
                             
+                            if cut_parts:
+                                self._blackout_cut_objects(tile_data, cut_parts, kept_parts, (abs_x1, abs_y1))
+
                             tile_labels = tile_labels_list  # Assign the list to the main var
                         
                         # Save tile image and labels
