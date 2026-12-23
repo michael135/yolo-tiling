@@ -1,6 +1,6 @@
 from yolo_tiler import YoloTiler, TileConfig
 
-src = "/Users/michaeld/michaeld/coffe_fruit.v2i.yolov11"         # Source YOLO dataset directory
+src = "/Users/michaeld/michaeld/coffe_fruit.v2i.yolov11_copy"         # Source YOLO dataset directory
 dst = "/Users/michaeld/michaeld/coffe_fruit.v2i.yolov11-tile"   # Output directory for tiled dataset
 
 config = TileConfig(
@@ -49,7 +49,7 @@ config = TileConfig(
     margins=0.0,
 
     # Include negative samples (tiles without any instances)
-    include_negative_samples=True,
+    include_negative_samples=False,
 
     # Include source data (copied over, and included in the tiled dataset)
     copy_source_data=False,
